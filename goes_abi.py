@@ -20,6 +20,10 @@ from typing import Optional
 import numpy as np
 import s3fs
 import xarray as xr
+from PIL import Image
+
+# Grid crudo del último scan, usado para renderizar la imagen ABI on-demand.
+_last_grid: dict = {}
 
 BUCKET = "noaa-goes19"
 PRODUCT = "ABI-L2-CMIPF"  # Cloud & Moisture Imagery, Full Disk
@@ -222,6 +226,16 @@ async def fetch_abi_snapshot(region: dict) -> AbiSnapshot:
 
     _previous["abi"] = {"scan_time": scan_time, "min_temp": min_temp, "cells": cells}
 
+    # Cachear grid crudo para renderizado de imagen
+    _last_grid.clear()
+    _last_grid.update({
+        "lat": lat_r,
+        "lon": lon_r,
+        "temp": temp_r,
+        "scan_time": scan_time.isoformat(),
+        "region": dict(region),
+    })
+
     return AbiSnapshot(
         available=True,
         last_scan_at=scan_time.isoformat(),
@@ -233,6 +247,69 @@ async def fetch_abi_snapshot(region: dict) -> AbiSnapshot:
         nearest_cell=None,
         cells=cells,
     )
+
+
+def render_abi_png(width: int = 640, height: int = 480) -> Optional[dict]:
+    """Re-grilla el último scan a una imagen RGBA equirectangular sobre la región."""
+    if not _last_grid:
+        return None
+    lat = _last_grid["lat"]
+    lon = _last_grid["lon"]
+    temp = _last_grid["temp"]
+    region = _last_grid["region"]
+    scan_time = _last_grid["scan_time"]
+
+    mask = ~np.isnan(temp)
+    if not np.any(mask):
+        return None
+
+    lats = lat[mask].ravel()
+    lons = lon[mask].ravel()
+    temps = temp[mask].ravel()
+
+    lat_min, lat_max = region["lat_min"], region["lat_max"]
+    lon_min, lon_max = region["lon_min"], region["lon_max"]
+
+    iy = ((lat_max - lats) / (lat_max - lat_min) * (height - 1)).astype(np.int32)
+    ix = ((lons - lon_min) / (lon_max - lon_min) * (width - 1)).astype(np.int32)
+    valid = (iy >= 0) & (iy < height) & (ix >= 0) & (ix < width)
+    iy, ix, temps = iy[valid], ix[valid], temps[valid]
+
+    grid_flat = np.full(height * width, np.inf, dtype=np.float32)
+    flat_idx = iy * width + ix
+    np.minimum.at(grid_flat, flat_idx, temps.astype(np.float32))
+    grid = grid_flat.reshape(height, width)
+
+    valid_pix = np.isfinite(grid)
+    t = np.where(valid_pix, grid, 100.0)  # invalidos → cálidos → transparentes
+
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+    # Colormap por capas (IR convencional para topes nubosos)
+    m2 = (t <= 0)   & (t > -20)
+    m3 = (t <= -20) & (t > -40)
+    m4 = (t <= -40) & (t > -55)
+    m5 = (t <= -55) & (t > -70)
+    m6 = (t <= -70)
+    rgba[m2] = (180, 200, 220,  90)   # nubes medias, gris azulado
+    rgba[m3] = (255, 230,  60, 170)   # amarillo
+    rgba[m4] = (255, 110,  20, 210)   # naranja
+    rgba[m5] = (220,  20, 120, 230)   # magenta (núcleo convectivo)
+    rgba[m6] = (255, 255, 255, 250)   # blanco (overshooting)
+
+    img = Image.fromarray(rgba, mode="RGBA")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+
+    finite_min = float(np.nanmin(np.where(valid_pix, grid, np.nan))) if np.any(valid_pix) else None
+    return {
+        "png": buf.getvalue(),
+        "bounds": [[lat_min, lon_min], [lat_max, lon_max]],
+        "scan_time": scan_time,
+        "min_temp_c": round(finite_min, 1) if finite_min is not None else None,
+        "width": width,
+        "height": height,
+    }
+
 
 
 def localize_for_point(snapshot: AbiSnapshot, lat: float, lon: float) -> AbiSnapshot:

@@ -8,4 +8,5 @@ aiobotocore==2.15.2
 pyproj==3.7.0
 python-dotenv==1.0.1
 apscheduler==3.10.4
-h5netcdf
+pillow==11.0.0
+h5netcdf==1.4.1
